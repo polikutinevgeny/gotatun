@@ -42,7 +42,7 @@ use tracing::{Level, instrument};
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::{Tunn, TunnResult};
+use crate::noise::{TransportPaddingConfig, Tunn, TunnResult};
 use crate::packet::{PacketBufPool, WgHeaders, WgKind};
 use crate::task::Task;
 use crate::tun::{IpRecv, IpSend, MtuWatcher};
@@ -139,6 +139,8 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
     peers_by_idx: parking_lot::Mutex<HashMap<u32, Arc<Mutex<PeerState>>>>,
     index_table: IndexTable,
     wg_headers: WgHeaders,
+    disable_cookies: bool,
+    transport_padding: Option<TransportPaddingConfig>,
 
     rate_limiter: Option<Arc<RateLimiter>>,
 
@@ -493,6 +495,9 @@ impl<T: DeviceTransports> DeviceState<T> {
         if let Some(timer_params) = peer_builder.danger_timer_params {
             tunn.dangerously_set_timer_params(timer_params);
         }
+        if let Some(ref transport_padding) = self.transport_padding {
+            tunn.set_transport_padding(Some(transport_padding.clone()));
+        }
 
         PeerState::new(
             tunn,
@@ -546,11 +551,10 @@ impl<T: DeviceTransports> DeviceState<T> {
             return Reconfigure::No;
         }
 
-        let rate_limiter = Arc::new(RateLimiter::new_with_headers(
-            &public_key,
-            HANDSHAKE_RATE_LIMIT,
-            self.wg_headers,
-        ));
+        let rate_limiter = Arc::new(
+            RateLimiter::new_with_headers(&public_key, HANDSHAKE_RATE_LIMIT, self.wg_headers)
+                .with_disable_cookies(self.disable_cookies),
+        );
 
         for peer in self.peers.values_mut() {
             peer.lock().await.tunnel.set_static_private(

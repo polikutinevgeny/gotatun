@@ -92,6 +92,20 @@ pub struct TimerParams {
     ///
     /// Sampled when a session is established.
     pub rekey_after_time: RangeInclusive<Duration>,
+    /// Session expiry range (`reject_after_time`, default `180s..=180s`).
+    ///
+    /// Session expiry uses the upper bound; receive-triggered key refresh samples uniformly
+    /// from the range minus `keepalive_timeout.start()` and `rekey_timeout.start()`, matching
+    /// AmneziaWG 3.1.
+    pub reject_after_time: RangeInclusive<Duration>,
+    /// Optional AmneziaWG 3.1 retry budget (`max_handshake_attempts`) replacing the fixed
+    /// 90-second `REKEY_ATTEMPT_TIME` cap.
+    ///
+    /// Sampled when a handshake sequence begins; when exceeded, the initiation is abandoned.
+    pub max_handshake_attempts: Option<RangeInclusive<u32>>,
+    /// Optional randomized persistent keepalive interval range (AmneziaWG 3.1
+    /// `persistent_keepalive_interval`). Resampled on each authenticated packet traversal.
+    pub persistent_keepalive: Option<RangeInclusive<Duration>>,
 }
 
 impl Default for TimerParams {
@@ -102,6 +116,9 @@ impl Default for TimerParams {
                 ..=(KEEPALIVE_TIMEOUT + REKEY_TIMEOUT + MAX_JITTER),
             rekey_timeout: REKEY_TIMEOUT..=(REKEY_TIMEOUT + MAX_JITTER),
             rekey_after_time: REKEY_AFTER_TIME..=REKEY_AFTER_TIME,
+            reject_after_time: REJECT_AFTER_TIME..=REJECT_AFTER_TIME,
+            max_handshake_attempts: None,
+            persistent_keepalive: None,
         }
     }
 }
@@ -134,6 +151,13 @@ pub struct Timers {
     /// Current rekey-after-time deadline.
     /// Sampled from [`TimerParams::rekey_after_time`] when a session is established.
     rekey_after_time: Duration,
+    /// Current receive-side key refresh deadline.
+    /// Sampled from [`TimerParams::reject_after_time`] minus keepalive/rekey lower bounds.
+    key_refresh_receiving: Duration,
+    /// Number of retransmissions sent during the current handshake sequence.
+    pub(super) handshake_attempts: u32,
+    /// Sampled retransmission cap when [`TimerParams::max_handshake_attempts`] is `Some`.
+    pub(super) max_handshake_attempts: u32,
 }
 
 impl Timers {
@@ -154,6 +178,9 @@ impl Timers {
             new_handshake_timeout: Duration::ZERO,
             rekey_timeout: Duration::ZERO,
             rekey_after_time: Duration::ZERO,
+            key_refresh_receiving: Duration::ZERO,
+            handshake_attempts: 0,
+            max_handshake_attempts: 0,
         };
         timers.dangerously_set_params(TimerParams::default());
         timers
@@ -167,7 +194,30 @@ impl Timers {
         self.new_handshake_timeout = *params.new_handshake_timeout.start();
         self.rekey_timeout = *params.rekey_timeout.start();
         self.rekey_after_time = *params.rekey_after_time.end();
+        self.key_refresh_receiving = params
+            .reject_after_time
+            .end()
+            .saturating_sub(*params.keepalive_timeout.start() + *params.rekey_timeout.start());
+        self.handshake_attempts = 0;
+        self.max_handshake_attempts = params
+            .max_handshake_attempts
+            .as_ref()
+            .map_or(0, |r| *r.end());
+        if let Some(ref range) = params.persistent_keepalive {
+            if *range.end() > Duration::ZERO {
+                let was_enabled = self.persistent_keepalive.is_some();
+                self.persistent_keepalive = Some((*range.start()).max(Duration::from_secs(1)));
+                self.persistent_keepalive_due = self.persistent_keepalive_due || !was_enabled;
+            } else {
+                self.persistent_keepalive = None;
+                self.persistent_keepalive_due = false;
+            }
+        }
         self.params = params;
+    }
+
+    fn keychain_expire_time(&self) -> Duration {
+        *self.params.reject_after_time.end()
     }
 
     fn is_initiator(&self) -> bool {
@@ -230,6 +280,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
                 // Reset persistent keepalive timer for any authenticated packet
                 // Ref: https://github.com/torvalds/linux/blob/9716c086c8e8b141d35aa61f2e96a2e83de212a7/drivers/net/wireguard/timers.c#L215-L220
                 self.timers[TimePersistentKeepalive] = time;
+                self.resample_persistent_keepalive();
             }
             TimeLastDataPacketReceived if self.timers.want_keepalive.is_none() => {
                 self.timers.keepalive_timeout = self.sample_timer(|p| &p.keepalive_timeout);
@@ -246,6 +297,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
                 // Reset persistent keepalive timer for any authenticated packet
                 // Ref: https://github.com/torvalds/linux/blob/9716c086c8e8b141d35aa61f2e96a2e83de212a7/drivers/net/wireguard/timers.c#L215-L220
                 self.timers[TimePersistentKeepalive] = time;
+                self.resample_persistent_keepalive();
             }
             TimeLastDataPacketSent if self.timers.want_handshake.is_none() => {
                 self.timers.new_handshake_timeout = self.sample_timer(|p| &p.new_handshake_timeout);
@@ -271,10 +323,41 @@ impl<R: rand::RngCore + Send> Tunn<R> {
         }
     }
 
+    fn resample_persistent_keepalive(&mut self) {
+        let Some(range) = self.timers.params.persistent_keepalive.clone() else {
+            return;
+        };
+        if *range.end() == Duration::ZERO {
+            return;
+        }
+        let sampled = if range.start() >= range.end() {
+            *range.start()
+        } else {
+            self.jitter_rng.random_range(range)
+        };
+        self.timers.persistent_keepalive = Some(sampled.max(Duration::from_secs(1)));
+    }
+
+    pub(super) fn sample_max_handshake_attempts(&mut self) {
+        self.timers.handshake_attempts = 0;
+        if let Some(range) = self.timers.params.max_handshake_attempts.clone() {
+            self.timers.max_handshake_attempts = if range.start() >= range.end() {
+                *range.start()
+            } else {
+                self.jitter_rng.random_range(range)
+            };
+        }
+    }
+
     pub(super) fn timer_tick_session_established(&mut self, is_initiator: bool) {
         self.timer_tick(TimeSessionEstablished);
         self.timers.is_initiator = is_initiator;
         self.timers.rekey_after_time = self.sample_timer(|p| &p.rekey_after_time);
+        let reject_after = self.sample_timer(|p| &p.reject_after_time);
+        let keepalive_lo = *self.timers.params.keepalive_timeout.start();
+        let rekey_lo = *self.timers.params.rekey_timeout.start();
+        self.timers.key_refresh_receiving = reject_after.saturating_sub(keepalive_lo + rekey_lo);
+        self.sample_max_handshake_attempts();
     }
 
     // We don't really clear the timers, but we set them to the current time to
@@ -309,6 +392,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
     }
 
     fn update_session_timers(&mut self, time_now: Duration) {
+        let expire = self.timers.keychain_expire_time();
         for slot in self
             .sessions
             .iter_mut()
@@ -316,7 +400,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
         {
             // Forget about expired sessions
             if let Some(expired) = slot
-                && time_now - expired.derived_at > REJECT_AFTER_TIME
+                && time_now - expired.derived_at > expire
             {
                 tracing::trace!(
                     "SESSION_EXPIRED(REJECT_AFTER_TIME): {}",
@@ -374,7 +458,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
 
             // All ephemeral private keys and symmetric session keys are zeroed out after
             // (REJECT_AFTER_TIME * 3) ms if no new keys have been exchanged.
-            if now - session_derived >= REJECT_AFTER_TIME * 3 {
+            if now - session_derived >= self.timers.keychain_expire_time() * 3 {
                 tracing::trace!("CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)");
                 self.expire_zero_keys();
                 return Err(WireGuardError::ConnectionExpired);
@@ -382,7 +466,13 @@ impl<R: rand::RngCore + Send> Tunn<R> {
 
             if let Some(time_init_sent) = self.handshake.timer() {
                 // Handshake Initiation Retransmission
-                if now - handshake_started >= REKEY_ATTEMPT_TIME {
+                let attempts_exhausted = if self.timers.params.max_handshake_attempts.is_some() {
+                    time_init_sent.elapsed() >= self.timers.rekey_timeout
+                        && self.timers.handshake_attempts > self.timers.max_handshake_attempts
+                } else {
+                    now - handshake_started >= REKEY_ATTEMPT_TIME
+                };
+                if attempts_exhausted {
                     // Abandoning our timed-out initiation clears staged traffic without wiping
                     // unexpired sessions, which stay usable until REJECT_AFTER_TIME or
                     // REJECT_AFTER_TIME * 3.
@@ -395,10 +485,9 @@ impl<R: rand::RngCore + Send> Tunn<R> {
                         return Ok(None);
                     }
 
-                    // After REKEY_ATTEMPT_TIME ms of trying to initiate a new handshake,
-                    // the retries give up and cease, and clear all existing packets queued
-                    // up to be sent. If a packet is explicitly queued up to be sent, then
-                    // this timer is reset.
+                    // After REKEY_ATTEMPT_TIME ms (or max_handshake_attempts) of trying to
+                    // initiate a new handshake, the retries give up and cease, and clear all
+                    // existing packets queued up to be sent.
                     tracing::debug!("CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)");
                     self.expire_handshake_attempt();
                     return Err(WireGuardError::ConnectionExpired);
@@ -431,8 +520,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
                     // - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT ms old, we initiate a new
                     // handshake.
                     if session_established < data_packet_received
-                        && now - session_established
-                            >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
+                        && now - session_established >= self.timers.key_refresh_receiving
                     {
                         tracing::trace!(
                             "HANDSHAKE(REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - \

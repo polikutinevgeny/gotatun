@@ -28,7 +28,7 @@ mod secret;
 mod session;
 mod timers;
 
-use rand::{RngCore, SeedableRng, rngs::StdRng};
+use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use zerocopy::IntoBytes;
 
 use crate::noise::errors::WireGuardError;
@@ -41,11 +41,36 @@ use crate::tun::MtuWatcher;
 use gotatun_crypto::x25519;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::ops::RangeInclusive;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::Duration;
 
 pub use psk::PresharedKey;
 pub use timers::TimerParams;
+
+/// Default initial `udp_window` matching AmneziaWG 3.1 `DefaultUdpWindow`.
+pub const DEFAULT_AWG_UDP_WINDOW: u32 = 500;
+
+/// AmneziaWG 3.1 inner transport-payload padding policy (`content_padding_addition` and
+/// `random_trailers` fallback) and shared dynamic `udp_window`.
+#[derive(Clone, Debug)]
+pub struct TransportPaddingConfig {
+    /// Transport prefix padding length (`S4`) in bytes, counted toward `udp_window`.
+    pub s4_padding: u16,
+    /// Optional inclusive range (`min..=max`) of trailing zero bytes appended inside AEAD
+    /// plaintext (clamped to `udp_window - packet_size`). Ignored when `None` or `0..=0`.
+    pub content_padding_addition: Option<RangeInclusive<u16>>,
+    /// When `true` and `content_padding_addition` is unset/zero, appends `0..(udp_window -
+    /// packet_size)` trailing zero bytes inside AEAD plaintext.
+    pub random_trailers: bool,
+    /// Shared per-device/peer UDP window (initialized to [`DEFAULT_AWG_UDP_WINDOW`], updated on
+    /// outbound and authenticated inbound transport packets) so outer framing can size
+    /// handshake/cookie `random_trailers` consistently.
+    pub udp_window: Arc<AtomicU32>,
+}
 
 const MAX_QUEUE_DEPTH: usize = 256;
 /// number of sessions in the ring, better keep a PoT.
@@ -104,8 +129,10 @@ pub struct Tunn<R: RngCore + Send = StdRng> {
     tx_bytes: usize,
     rx_bytes: usize,
     rate_limiter: Arc<RateLimiter>,
-    /// RNG used for handshake retry jitter.
+    /// RNG used for handshake retry jitter and transport padding.
     jitter_rng: R,
+    /// Optional AmneziaWG 3.1 inner transport-payload padding policy.
+    transport_padding: Option<TransportPaddingConfig>,
 }
 
 impl Tunn<StdRng> {
@@ -165,7 +192,52 @@ impl<R: RngCore + Send> Tunn<R> {
 
             rate_limiter,
             jitter_rng,
+            transport_padding: None,
         }
+    }
+
+    /// Configure AmneziaWG 3.1 inner transport-payload padding (`content_padding_addition` /
+    /// `random_trailers` fallback) and shared `udp_window`.
+    pub fn set_transport_padding(&mut self, transport_padding: Option<TransportPaddingConfig>) {
+        self.transport_padding = transport_padding;
+    }
+
+    /// Compute AmneziaWG 3.1 inner transport trailing-zero padding length (matching
+    /// `amneziawg-go` `RoutineEncryption`). Returns `None` when standard 16-byte WireGuard
+    /// padding should be used instead.
+    fn compute_awg_transport_padding(&mut self, plaintext_len: usize) -> Option<usize> {
+        let cfg = self.transport_padding.as_ref()?;
+        let packet_size = usize::from(cfg.s4_padding) + WgData::OVERHEAD + plaintext_len;
+        let window_candidate = u32::try_from(packet_size).unwrap_or(u32::MAX);
+        let prev = cfg
+            .udp_window
+            .fetch_max(window_candidate, Ordering::Relaxed);
+        let udp_window = usize::try_from(prev.max(window_candidate)).unwrap_or(usize::MAX);
+
+        if let Some(range) = cfg.content_padding_addition.clone()
+            && *range.end() > 0
+        {
+            if udp_window < packet_size {
+                return Some(0);
+            }
+            let space = udp_window - packet_size;
+            let add = if range.start() >= range.end() {
+                usize::from(*range.start())
+            } else {
+                usize::from(self.jitter_rng.random_range(range))
+            };
+            return Some(add.min(space));
+        }
+
+        if cfg.random_trailers {
+            if udp_window <= packet_size {
+                return Some(0);
+            }
+            let space = udp_window - packet_size;
+            return Some(self.jitter_rng.random_range(0..space));
+        }
+
+        None
     }
 
     /// Check if the tunnel handshake has expired.
@@ -236,7 +308,14 @@ impl<R: RngCore + Send> Tunn<R> {
         mut packet: Packet,
         tun_mtu: Option<&mut MtuWatcher>,
     ) -> Option<WgKind> {
-        if let Some(tun_mtu) = tun_mtu {
+        let use_awg_padding = self.transport_padding.as_ref().is_some_and(|cfg| {
+            cfg.random_trailers
+                || cfg
+                    .content_padding_addition
+                    .as_ref()
+                    .is_some_and(|r| *r.end() > 0)
+        });
+        if !use_awg_padding && let Some(tun_mtu) = tun_mtu {
             packet = pad_to_x16(packet, tun_mtu);
         }
 
@@ -255,20 +334,36 @@ impl<R: RngCore + Send> Tunn<R> {
     ///
     /// Returns `Err(original_packet)` if there is no active session, or if the active session's
     /// sending counter has reached `REJECT_AFTER_MESSAGES`.
-    pub fn encapsulate_with_session(&mut self, packet: Packet) -> Result<Packet<WgData>, Packet> {
-        if let Some(slot) = self.current_session() {
-            // Send the packet using an established session
-            let packet = slot.session.format_packet_data(packet)?;
-            self.timer_tick(TimerName::TimeLastPacketSent);
-            // Exclude Keepalive packets from timer update.
-            if !packet.is_keepalive() {
-                self.timer_tick(TimerName::TimeLastDataPacketSent);
-            }
-            self.tx_bytes += packet.as_bytes().len();
-            Ok(packet)
-        } else {
-            Err(packet)
+    pub fn encapsulate_with_session(
+        &mut self,
+        mut packet: Packet,
+    ) -> Result<Packet<WgData>, Packet> {
+        if self.current_session().is_none() {
+            return Err(packet);
         }
+        let is_keepalive = packet.is_empty();
+        let original_len = packet.len();
+        if let Some(pad) = self.compute_awg_transport_padding(original_len)
+            && pad > 0
+        {
+            packet.buf_mut().resize(original_len + pad, 0);
+        }
+        let slot = self.current_session().expect("checked above");
+        // Send the packet using an established session
+        let packet = match slot.session.format_packet_data(packet) {
+            Ok(packet) => packet,
+            Err(mut packet) => {
+                packet.truncate(original_len);
+                return Err(packet);
+            }
+        };
+        self.timer_tick(TimerName::TimeLastPacketSent);
+        // Exclude Keepalive packets (including padded AmneziaWG 3.1 keepalives) from timer update.
+        if !is_keepalive {
+            self.timer_tick(TimerName::TimeLastDataPacketSent);
+        }
+        self.tx_bytes += packet.as_bytes().len();
+        Ok(packet)
     }
 
     /// Process an incoming WireGuard packet from the network.
@@ -326,6 +421,11 @@ impl<R: RngCore + Send> Tunn<R> {
 
         let mut p = p.into_bytes();
         p.truncate(0);
+        if let Some(pad) = self.compute_awg_transport_padding(0)
+            && pad > 0
+        {
+            p.buf_mut().resize(pad, 0);
+        }
 
         let keepalive_packet = session
             .format_packet_data(p)
@@ -414,7 +514,22 @@ impl<R: RngCore + Send> Tunn<R> {
     /// Decrypt a data packet, and return a [`TunnResult::WriteToTunnel`] (`Ipv4` or `Ipv6`) if
     /// successful.
     fn handle_data(&mut self, packet: Packet<WgData>) -> Result<TunnResult, WireGuardError> {
-        let decapsulated_packet = self.decapsulate_with_session(packet)?;
+        let mut decapsulated_packet = self.decapsulate_with_session(packet)?;
+
+        if let Some(cfg) = &self.transport_padding {
+            // Match `amneziawg-go` `RoutineSequentialReceiver`: update `udp_window` only after
+            // AEAD authentication and replay-counter validation succeed.
+            let rx_window = u32::from(cfg.s4_padding)
+                .saturating_add(crate::packet::WgDataHeader::LEN as u32)
+                .saturating_add(u32::try_from(decapsulated_packet.len()).unwrap_or(u32::MAX));
+            cfg.udp_window.fetch_max(rx_window, Ordering::Relaxed);
+        }
+
+        // AmneziaWG 3.1 pads keepalives with trailing zero bytes inside AEAD plaintext;
+        // valid IPv4/IPv6 headers always begin with version nibble 4 or 6, never 0x00.
+        if decapsulated_packet.first() == Some(&0) {
+            decapsulated_packet.truncate(0);
+        }
 
         if !decapsulated_packet.is_empty() {
             self.timer_tick(TimerName::TimeLastDataPacketReceived);
@@ -486,6 +601,9 @@ impl<R: RngCore + Send> Tunn<R> {
 
         if starting_new_handshake {
             self.timer_tick(TimerName::TimeLastHandshakeStarted);
+            self.sample_max_handshake_attempts();
+        } else {
+            self.timers.handshake_attempts = self.timers.handshake_attempts.saturating_add(1);
         }
         self.timer_tick(TimerName::TimeLastPacketSent);
         self.update_rekey_timeout();
@@ -2032,5 +2150,113 @@ mod tests {
             panic!("expected decrypted reply");
         };
         assert_eq!(dec_reply.as_bytes(), orig_payload.as_slice());
+    }
+
+    #[test]
+    fn awg31_disable_cookies_skips_under_load_challenge_but_enforces_mac1() {
+        let my_priv = x25519::StaticSecret::random_from_rng(rand_core::OsRng);
+        let my_pub = x25519::PublicKey::from(&my_priv);
+        let their_priv = x25519::StaticSecret::random_from_rng(rand_core::OsRng);
+        let their_pub = x25519::PublicKey::from(&their_priv);
+
+        let my_rl = Arc::new(RateLimiter::new(&my_pub, 0).with_disable_cookies(true));
+        let their_rl = Arc::new(RateLimiter::new(&their_pub, 0).with_disable_cookies(true));
+        let mut my_tun = Tunn::new(
+            my_priv,
+            their_pub,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            my_rl,
+        );
+        let peer_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 51820);
+
+        // Even with limit=0 (immediately under load), disable_cookies allows valid MAC1 through
+        // without issuing a CookieReply.
+        let init = my_tun.format_handshake_initiation(false).unwrap();
+        let init_bytes = init.as_bytes().to_vec();
+        let verified = their_rl.verify_packet(
+            peer_addr,
+            Packet::from_bytes(BytesMut::from(&init_bytes[..])),
+        );
+        assert!(matches!(verified, Ok(WgKind::HandshakeInit(_))));
+
+        // Corrupting MAC1 must still fail even when cookies are disabled.
+        let mut bad = init_bytes;
+        let mac1_off = bad.len() - 32;
+        bad[mac1_off] ^= 0xff;
+        let rejected =
+            their_rl.verify_packet(peer_addr, Packet::from_bytes(BytesMut::from(&bad[..])));
+        assert!(matches!(
+            rejected,
+            Err(TunnResult::Err(WireGuardError::InvalidMac))
+        ));
+    }
+
+    #[test]
+    fn awg31_transport_padding_and_padded_keepalive_roundtrip() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let my_window = Arc::new(AtomicU32::new(DEFAULT_AWG_UDP_WINDOW));
+        let their_window = Arc::new(AtomicU32::new(DEFAULT_AWG_UDP_WINDOW));
+        my_tun.set_transport_padding(Some(TransportPaddingConfig {
+            s4_padding: 32,
+            content_padding_addition: Some(16..=48),
+            random_trailers: true,
+            udp_window: Arc::clone(&my_window),
+        }));
+        their_tun.set_transport_padding(Some(TransportPaddingConfig {
+            s4_padding: 32,
+            content_padding_addition: Some(16..=48),
+            random_trailers: true,
+            udp_window: Arc::clone(&their_window),
+        }));
+
+        // Complete handshake; confirmation keepalive is itself padded inside AEAD.
+        let init = my_tun.format_handshake_initiation(false).unwrap();
+        let TunnResult::WriteToNetwork(WgKind::HandshakeResp(resp)) =
+            their_tun.handle_incoming_packet(WgKind::HandshakeInit(init))
+        else {
+            panic!("expected handshake response");
+        };
+        let TunnResult::WriteToNetwork(WgKind::Data(confirm_ka)) =
+            my_tun.handle_incoming_packet(WgKind::HandshakeResp(resp))
+        else {
+            panic!("expected confirmation keepalive");
+        };
+        // Confirmation keepalive should have 16..=48 bytes of inner zero padding.
+        let ka_inner_len = confirm_ka.as_bytes().len() - WgData::OVERHEAD;
+        assert!(
+            (16..=48).contains(&ka_inner_len),
+            "unexpected keepalive pad: {ka_inner_len}"
+        );
+
+        // Receiver treats zero-prefixed padded keepalive as empty (does not confuse it for IP data).
+        let TunnResult::WriteToTunnel(dec_ka) =
+            their_tun.handle_incoming_packet(WgKind::Data(confirm_ka))
+        else {
+            panic!("expected keepalive WriteToTunnel");
+        };
+        assert!(dec_ka.is_empty(), "padded keepalive must decode as empty");
+
+        // Regular IPv4 packet gets 16..=48 trailing zero bytes inside AEAD and truncates cleanly.
+        let ip_pkt = create_ipv4_udp_packet();
+        let orig_len = ip_pkt.as_bytes().len();
+        let enc = my_tun
+            .encapsulate_with_session(ip_pkt.clone().into_bytes())
+            .expect("encapsulate padded IPv4");
+        let padded_plain_len = enc.as_bytes().len() - WgData::OVERHEAD;
+        assert!(
+            (orig_len + 16..=orig_len + 48).contains(&padded_plain_len),
+            "expected {orig_len}+16..={orig_len}+48, got {padded_plain_len}"
+        );
+        let TunnResult::WriteToTunnel(dec_ip) = their_tun.handle_incoming_packet(WgKind::Data(enc))
+        else {
+            panic!("expected decrypted IPv4");
+        };
+        let parsed = dec_ip
+            .try_into_ipvx()
+            .expect("valid IPv4 after zero trim")
+            .unwrap_left();
+        assert_eq!(parsed.as_bytes(), ip_pkt.as_bytes());
     }
 }

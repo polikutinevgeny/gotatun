@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, RwLock, watch};
 use x25519_dalek::StaticSecret;
 
 use crate::device::Error;
+use crate::noise::TransportPaddingConfig;
 use crate::noise::index_table::IndexTable;
 use crate::packet::WgHeaders;
 #[cfg(feature = "tun")]
@@ -48,6 +49,8 @@ pub struct DeviceBuilder<Udp, TunTx, TunRx> {
     peers: Vec<Peer>,
     index_table: Option<IndexTable>,
     wg_headers: WgHeaders,
+    disable_cookies: bool,
+    transport_padding: Option<TransportPaddingConfig>,
     suspended: bool,
 
     #[cfg(target_os = "linux")]
@@ -84,6 +87,8 @@ impl DeviceBuilder<Nul, Nul, Nul> {
             peers: Vec::new(),
             index_table: None,
             wg_headers: WgHeaders::STANDARD,
+            disable_cookies: false,
+            transport_padding: None,
             suspended: false,
             #[cfg(target_os = "linux")]
             fwmark: None,
@@ -112,6 +117,8 @@ impl<X, Y> DeviceBuilder<Nul, X, Y> {
             peers: self.peers,
             index_table: self.index_table,
             wg_headers: self.wg_headers,
+            disable_cookies: self.disable_cookies,
+            transport_padding: self.transport_padding,
             suspended: self.suspended,
             #[cfg(target_os = "linux")]
             fwmark: self.fwmark,
@@ -189,6 +196,8 @@ impl<X> DeviceBuilder<X, Nul, Nul> {
             peers: self.peers,
             index_table: self.index_table,
             wg_headers: self.wg_headers,
+            disable_cookies: self.disable_cookies,
+            transport_padding: self.transport_padding,
             suspended: self.suspended,
             #[cfg(target_os = "linux")]
             fwmark: self.fwmark,
@@ -255,6 +264,20 @@ impl<X, Y, Z> DeviceBuilder<X, Y, Z> {
         self
     }
 
+    /// Disable under-load cookie replies (`MAC2`) while keeping `MAC1` verification enabled
+    /// (AmneziaWG 3.1 `disable_cookies`).
+    pub const fn with_disable_cookies(mut self, disable_cookies: bool) -> Self {
+        self.disable_cookies = disable_cookies;
+        self
+    }
+
+    /// Configure AmneziaWG 3.1 inner transport-payload padding (`content_padding_addition` /
+    /// `random_trailers`) and shared `udp_window`.
+    pub fn with_transport_padding(mut self, transport_padding: TransportPaddingConfig) -> Self {
+        self.transport_padding = Some(transport_padding);
+        self
+    }
+
     /// Set the device to be suspended or resumed on build.
     ///
     /// By default, the device is brought up in the resumed state.
@@ -302,6 +325,8 @@ impl<Udp: UdpTransportFactory, TunTx: IpSend, TunRx: IpRecv> DeviceBuilder<Udp, 
             key_pair: None,
             index_table: self.index_table.unwrap_or_else(IndexTable::from_os_rng),
             wg_headers: self.wg_headers,
+            disable_cookies: self.disable_cookies,
+            transport_padding: self.transport_padding,
             peers: Default::default(),
             peers_by_idx: parking_lot::Mutex::new(Default::default()),
             peers_by_ip: AllowedIps::new(),

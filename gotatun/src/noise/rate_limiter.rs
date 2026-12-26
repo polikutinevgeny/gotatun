@@ -76,6 +76,9 @@ pub struct RateLimiter {
     ip_counts: Mutex<IpCounts>,
     /// Wire packet-type headers (standard WG or custom AmneziaWG ranges).
     headers: WgHeaders,
+    /// When true (AmneziaWG 3.1 `disable_cookies`), skip under-load cookie challenges / `MAC2`
+    /// while still enforcing `MAC1`.
+    disable_cookies: bool,
 }
 
 impl RateLimiter {
@@ -110,7 +113,20 @@ impl RateLimiter {
                 last_reset: Instant::now(),
             }),
             headers,
+            disable_cookies: false,
         }
+    }
+
+    /// Configure whether under-load cookie replies (`MAC2`) are disabled (AmneziaWG 3.1
+    /// `disable_cookies`). `MAC1` verification remains active.
+    pub const fn with_disable_cookies(mut self, disable_cookies: bool) -> Self {
+        self.disable_cookies = disable_cookies;
+        self
+    }
+
+    /// Return whether cookie replies are disabled.
+    pub const fn cookies_disabled(&self) -> bool {
+        self.disable_cookies
     }
 
     /// Return the configured wire packet-type headers.
@@ -238,7 +254,7 @@ impl RateLimiter {
             return Err(TunnResult::Err(WireGuardError::InvalidMac));
         }
 
-        if self.is_under_load(src_addr.ip()) {
+        if !self.disable_cookies && self.is_under_load(src_addr.ip()) {
             let cookie = self.current_cookie(src_addr);
             let computed_mac2 = b2s_keyed_mac_16_2(&cookie, handshake.until_mac1(), mac1);
 
