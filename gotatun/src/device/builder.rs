@@ -16,6 +16,7 @@ use x25519_dalek::StaticSecret;
 
 use crate::device::Error;
 use crate::noise::index_table::IndexTable;
+use crate::packet::WgHeaders;
 #[cfg(feature = "tun")]
 use crate::tun::tun_async_device::TunDevice;
 use crate::{
@@ -46,6 +47,7 @@ pub struct DeviceBuilder<Udp, TunTx, TunRx> {
     // TODO: consider turning this into a typestate, and adding a special case for single peer
     peers: Vec<Peer>,
     index_table: Option<IndexTable>,
+    wg_headers: WgHeaders,
     suspended: bool,
 
     #[cfg(target_os = "linux")]
@@ -81,6 +83,7 @@ impl DeviceBuilder<Nul, Nul, Nul> {
             port: 0,
             peers: Vec::new(),
             index_table: None,
+            wg_headers: WgHeaders::STANDARD,
             suspended: false,
             #[cfg(target_os = "linux")]
             fwmark: None,
@@ -108,6 +111,7 @@ impl<X, Y> DeviceBuilder<Nul, X, Y> {
             port: self.port,
             peers: self.peers,
             index_table: self.index_table,
+            wg_headers: self.wg_headers,
             suspended: self.suspended,
             #[cfg(target_os = "linux")]
             fwmark: self.fwmark,
@@ -184,6 +188,7 @@ impl<X> DeviceBuilder<X, Nul, Nul> {
             port: self.port,
             peers: self.peers,
             index_table: self.index_table,
+            wg_headers: self.wg_headers,
             suspended: self.suspended,
             #[cfg(target_os = "linux")]
             fwmark: self.fwmark,
@@ -238,6 +243,18 @@ impl<X, Y, Z> DeviceBuilder<X, Y, Z> {
         self
     }
 
+    /// Configure custom 32-bit little-endian wire message-type headers (e.g., AmneziaWG H1..H4).
+    ///
+    /// Panics if `headers.is_valid()` is `false` (empty or overlapping ranges).
+    pub fn with_wg_headers(mut self, headers: WgHeaders) -> Self {
+        assert!(
+            headers.is_valid(),
+            "WgHeaders ranges must be valid and pairwise disjoint"
+        );
+        self.wg_headers = headers;
+        self
+    }
+
     /// Set the device to be suspended or resumed on build.
     ///
     /// By default, the device is brought up in the resumed state.
@@ -284,6 +301,7 @@ impl<Udp: UdpTransportFactory, TunTx: IpSend, TunRx: IpRecv> DeviceBuilder<Udp, 
             fwmark,
             key_pair: None,
             index_table: self.index_table.unwrap_or_else(IndexTable::from_os_rng),
+            wg_headers: self.wg_headers,
             peers: Default::default(),
             peers_by_idx: parking_lot::Mutex::new(Default::default()),
             peers_by_ip: AllowedIps::new(),

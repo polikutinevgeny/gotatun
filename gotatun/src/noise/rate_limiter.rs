@@ -13,7 +13,7 @@
 use super::handshake::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, b2s_mac_24};
 use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
 use crate::noise::{TunnResult, WireGuardError};
-use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgKind};
+use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgHeaders, WgKind};
 
 use aead::inout::InOutBuf;
 use constant_time_eq::constant_time_eq;
@@ -74,6 +74,8 @@ pub struct RateLimiter {
     limit: u64,
     /// Per-source-IP packet counts, reset every `RESET_PERIOD`
     ip_counts: Mutex<IpCounts>,
+    /// Wire packet-type headers (standard WG or custom AmneziaWG ranges).
+    headers: WgHeaders,
 }
 
 impl RateLimiter {
@@ -84,6 +86,15 @@ impl RateLimiter {
     /// * `public_key` - The device's public key, used for cookie generation
     /// * `limit` - Maximum number of packets allowed per rate limiting period
     pub fn new(public_key: &x25519::PublicKey, limit: u64) -> Self {
+        Self::new_with_headers(public_key, limit, WgHeaders::STANDARD)
+    }
+
+    /// Create a new rate limiter using custom wire packet-type headers.
+    pub fn new_with_headers(
+        public_key: &x25519::PublicKey,
+        limit: u64,
+        headers: WgHeaders,
+    ) -> Self {
         let mut secret_key = [0u8; 16];
         OsRng.try_fill_bytes(&mut secret_key).unwrap();
         RateLimiter {
@@ -98,7 +109,13 @@ impl RateLimiter {
                 counts: HashMap::new(),
                 last_reset: Instant::now(),
             }),
+            headers,
         }
+    }
+
+    /// Return the configured wire packet-type headers.
+    pub const fn headers(&self) -> WgHeaders {
+        self.headers
     }
 
     fn rand_bytes() -> [u8; 32] {
@@ -159,7 +176,11 @@ impl RateLimiter {
         cookie: Cookie,
         mac1: &[u8],
     ) -> WgCookieReply {
-        let mut wg_cookie_reply = WgCookieReply::new();
+        let header = self
+            .headers
+            .cookie
+            .pick_with(OsRng.try_next_u64().unwrap_or(0));
+        let mut wg_cookie_reply = WgCookieReply::new_with_header(header);
 
         // msg.message_type = 3
         // msg.reserved_zero = { 0, 0, 0 }
@@ -187,7 +208,7 @@ impl RateLimiter {
         packet: Packet,
     ) -> Result<WgKind, TunnResult> {
         let packet = packet
-            .try_into_wg()
+            .try_into_wg_with_headers(&self.headers)
             .map_err(|_err| TunnResult::Err(WireGuardError::InvalidPacket))?;
 
         // Verify and rate limit handshake messages only

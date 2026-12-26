@@ -23,15 +23,117 @@ use crate::{Packet, PoD};
 #[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C, packed)]
 pub(crate) struct Wg {
-    pub packet_type: WgPacketType,
+    pub packet_type: little_endian::U32,
     rest: [u8],
 }
 
 impl Debug for Wg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Wg")
-            .field("packet_type", &self.packet_type)
+            .field("packet_type", &self.packet_type.get())
             .finish()
+    }
+}
+
+/// Inclusive range of 32-bit little-endian wire message-type headers (e.g., AmneziaWG H1..H4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WgHeaderRange {
+    /// Minimum accepted/emitted header value (inclusive).
+    pub min: u32,
+    /// Maximum accepted/emitted header value (inclusive).
+    pub max: u32,
+}
+
+impl WgHeaderRange {
+    /// A single fixed header value (`value..=value`).
+    pub const fn single(value: u32) -> Self {
+        Self {
+            min: value,
+            max: value,
+        }
+    }
+
+    /// Construct a validated inclusive range (`min <= max`).
+    pub const fn new(min: u32, max: u32) -> Option<Self> {
+        if min <= max {
+            Some(Self { min, max })
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if `value` falls within `min..=max`.
+    #[inline]
+    pub const fn contains(self, value: u32) -> bool {
+        value >= self.min && value <= self.max
+    }
+
+    /// Returns `true` if two inclusive ranges overlap.
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.min <= other.max && other.min <= self.max
+    }
+
+    /// Map an arbitrary `u64` random value into `min..=max`.
+    #[inline]
+    pub const fn pick_with(self, random: u64) -> u32 {
+        if self.min >= self.max {
+            return self.min;
+        }
+        let span = (self.max as u64 - self.min as u64) + 1;
+        self.min + (random % span) as u32
+    }
+}
+
+/// Wire message-type header ranges for the four WireGuard packet classes.
+///
+/// Defaults to standard WireGuard (`1`, `2`, `3`, `4`). Custom pairwise-disjoint
+/// 32-bit ranges enable AmneziaWG `H1`..`H4` header obfuscation while preserving
+/// exact BLAKE2s `MAC1`/`MAC2` computation over the on-wire header bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WgHeaders {
+    /// Handshake initiation header range (`H1`, standard = `1`).
+    pub init: WgHeaderRange,
+    /// Handshake response header range (`H2`, standard = `2`).
+    pub resp: WgHeaderRange,
+    /// Cookie reply header range (`H3`, standard = `3`).
+    pub cookie: WgHeaderRange,
+    /// Transport data header range (`H4`, standard = `4`).
+    pub data: WgHeaderRange,
+}
+
+impl WgHeaders {
+    /// Standard WireGuard packet type headers (`1`, `2`, `3`, `4`).
+    pub const STANDARD: Self = Self {
+        init: WgHeaderRange::single(1),
+        resp: WgHeaderRange::single(2),
+        cookie: WgHeaderRange::single(3),
+        data: WgHeaderRange::single(4),
+    };
+
+    /// Validate that all four ranges have `min <= max` and are pairwise disjoint.
+    pub const fn is_valid(&self) -> bool {
+        let ranges = [self.init, self.resp, self.cookie, self.data];
+        let mut i = 0;
+        while i < ranges.len() {
+            if ranges[i].min > ranges[i].max {
+                return false;
+            }
+            let mut j = i + 1;
+            while j < ranges.len() {
+                if ranges[i].overlaps(ranges[j]) {
+                    return false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Default for WgHeaders {
+    fn default() -> Self {
+        Self::STANDARD
     }
 }
 
@@ -122,9 +224,8 @@ impl WgPacketType {
 #[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C)]
 pub struct WgDataHeader {
-    // INVARIANT: Must be WgPacketType::Data
-    packet_type: WgPacketType,
-    _reserved_zeros: [u8; 4 - size_of::<WgPacketType>()],
+    // Little-endian message type (4 for standard WireGuard, or custom H4).
+    packet_type: little_endian::U32,
 
     /// An integer that identifies the WireGuard session for the receiving peer.
     pub receiver_idx: little_endian::U32,
@@ -234,8 +335,13 @@ impl WgData {
 impl WgDataHeader {
     /// Construct a [`WgDataHeader`] where all fields except `packet_type` are zeroed.
     pub fn new() -> Self {
+        Self::new_with_header(WgPacketType::Data.0 as u32)
+    }
+
+    /// Construct a [`WgDataHeader`] with a custom 32-bit little-endian wire header.
+    pub fn new_with_header(header: u32) -> Self {
         Self {
-            packet_type: WgPacketType::Data,
+            packet_type: little_endian::U32::new(header),
             ..WgDataHeader::new_zeroed()
         }
     }
@@ -321,9 +427,8 @@ pub trait WgHandshakeBase:
 #[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C, packed)]
 pub struct WgHandshakeInit {
-    // INVARIANT: Must be WgPacketType::HandshakeInit
-    packet_type: WgPacketType,
-    _reserved_zeros: [u8; 4 - size_of::<WgPacketType>()],
+    // Little-endian message type (1 for standard WireGuard, or custom H1).
+    packet_type: little_endian::U32,
 
     /// An integer that identifies the WireGuard session for the initiating peer.
     pub sender_idx: little_endian::U32,
@@ -350,8 +455,13 @@ impl WgHandshakeInit {
 
     /// Construct a [`WgHandshakeInit`] where all fields except `packet_type` are zeroed.
     pub fn new() -> Self {
+        Self::new_with_header(WgPacketType::HandshakeInit.0 as u32)
+    }
+
+    /// Construct a [`WgHandshakeInit`] with a custom 32-bit little-endian wire header.
+    pub fn new_with_header(header: u32) -> Self {
         Self {
-            packet_type: WgPacketType::HandshakeInit,
+            packet_type: little_endian::U32::new(header),
             ..WgHandshakeInit::new_zeroed()
         }
     }
@@ -394,9 +504,8 @@ impl Default for WgHandshakeInit {
 #[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C, packed)]
 pub struct WgHandshakeResp {
-    // INVARIANT: Must be WgPacketType::HandshakeResp
-    packet_type: WgPacketType,
-    _reserved_zeros: [u8; 4 - size_of::<WgPacketType>()],
+    // Little-endian message type (2 for standard WireGuard, or custom H2).
+    packet_type: little_endian::U32,
 
     /// An integer that identifies the WireGuard session for the responding peer.
     pub sender_idx: little_endian::U32,
@@ -423,9 +532,23 @@ impl WgHandshakeResp {
 
     /// Construct a [`WgHandshakeResp`].
     pub fn new(sender_idx: u32, receiver_idx: u32, unencrypted_ephemeral: [u8; 32]) -> Self {
+        Self::new_with_header(
+            WgPacketType::HandshakeResp.0 as u32,
+            sender_idx,
+            receiver_idx,
+            unencrypted_ephemeral,
+        )
+    }
+
+    /// Construct a [`WgHandshakeResp`] with a custom 32-bit little-endian wire header.
+    pub fn new_with_header(
+        header: u32,
+        sender_idx: u32,
+        receiver_idx: u32,
+        unencrypted_ephemeral: [u8; 32],
+    ) -> Self {
         Self {
-            packet_type: WgPacketType::HandshakeResp,
-            _reserved_zeros: [0; 3],
+            packet_type: little_endian::U32::new(header),
             sender_idx: sender_idx.into(),
             receiver_idx: receiver_idx.into(),
             unencrypted_ephemeral,
@@ -467,9 +590,8 @@ impl WgHandshakeBase for WgHandshakeResp {
 #[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C, packed)]
 pub struct WgCookieReply {
-    // INVARIANT: Must be WgPacketType::CookieReply
-    packet_type: WgPacketType,
-    _reserved_zeros: [u8; 4 - size_of::<WgPacketType>()],
+    // Little-endian message type (3 for standard WireGuard, or custom H3).
+    packet_type: little_endian::U32,
 
     /// An integer that identifies the WireGuard session for the handshake-initiating peer.
     pub receiver_idx: little_endian::U32,
@@ -488,8 +610,13 @@ impl WgCookieReply {
 
     /// Construct a [`WgCookieReply`] where all fields except `packet_type` are zeroed.
     pub fn new() -> Self {
+        Self::new_with_header(WgPacketType::CookieReply.0 as u32)
+    }
+
+    /// Construct a [`WgCookieReply`] with a custom 32-bit little-endian wire header.
+    pub fn new_with_header(header: u32) -> Self {
         Self {
-            packet_type: WgPacketType::CookieReply,
+            packet_type: little_endian::U32::new(header),
             ..Self::new_zeroed()
         }
     }
@@ -502,24 +629,28 @@ impl Default for WgCookieReply {
 }
 
 impl Packet {
-    /// Try to cast to a WireGuard packet while sanity-checking packet type and size.
+    /// Try to cast to a WireGuard packet while sanity-checking standard packet type and size.
     pub fn try_into_wg(self) -> eyre::Result<WgKind> {
+        self.try_into_wg_with_headers(&WgHeaders::STANDARD)
+    }
+
+    /// Try to cast to a WireGuard packet while sanity-checking custom wire header ranges and size.
+    pub fn try_into_wg_with_headers(self, headers: &WgHeaders) -> eyre::Result<WgKind> {
         let wg = Wg::ref_from_bytes(self.as_bytes())
             .map_err(|_| eyre!("Not a wireguard packet, too small."))?;
 
         let len = wg.as_bytes().len();
-        match (wg.packet_type, len) {
-            (WgPacketType::HandshakeInit, WgHandshakeInit::LEN) => {
-                Ok(WgKind::HandshakeInit(self.cast()))
-            }
-            (WgPacketType::HandshakeResp, WgHandshakeResp::LEN) => {
-                Ok(WgKind::HandshakeResp(self.cast()))
-            }
-            (WgPacketType::CookieReply, WgCookieReply::LEN) => Ok(WgKind::CookieReply(self.cast())),
-            (WgPacketType::Data, WgData::OVERHEAD..) => Ok(WgKind::Data(self.cast())),
-            _ => {
-                bail!("Not a wireguard packet, bad type/size.");
-            }
+        let header = wg.packet_type.get();
+        if headers.init.contains(header) && len == WgHandshakeInit::LEN {
+            Ok(WgKind::HandshakeInit(self.cast()))
+        } else if headers.resp.contains(header) && len == WgHandshakeResp::LEN {
+            Ok(WgKind::HandshakeResp(self.cast()))
+        } else if headers.cookie.contains(header) && len == WgCookieReply::LEN {
+            Ok(WgKind::CookieReply(self.cast()))
+        } else if headers.data.contains(header) && len >= WgData::OVERHEAD {
+            Ok(WgKind::Data(self.cast()))
+        } else {
+            bail!("Not a wireguard packet, bad type/size.");
         }
     }
 }
@@ -536,5 +667,43 @@ impl Debug for WgPacketType {
         };
 
         f.debug_tuple(name).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wg_header_range_validation_and_picking() {
+        assert_eq!(WgHeaderRange::new(10, 5), None);
+        let range = WgHeaderRange::new(100, 105).expect("valid range");
+        assert!(!range.contains(99));
+        assert!(range.contains(100));
+        assert!(range.contains(105));
+        assert!(!range.contains(106));
+        for r in [0u64, 1, 5, 6, 17, u64::MAX] {
+            assert!(range.contains(range.pick_with(r)));
+        }
+
+        let full = WgHeaderRange::new(0, u32::MAX).expect("full u32 range");
+        assert_eq!(full.pick_with(0), 0);
+        assert_eq!(full.pick_with(u64::from(u32::MAX)), u32::MAX);
+
+        assert!(WgHeaders::STANDARD.is_valid());
+
+        let overlapping = WgHeaders {
+            init: WgHeaderRange::new(10, 20).expect("valid"),
+            resp: WgHeaderRange::new(20, 30).expect("valid"),
+            cookie: WgHeaderRange::single(40),
+            data: WgHeaderRange::single(50),
+        };
+        assert!(!overlapping.is_valid());
+
+        let inverted = WgHeaders {
+            init: WgHeaderRange { min: 20, max: 10 },
+            ..WgHeaders::STANDARD
+        };
+        assert!(!inverted.is_valid());
     }
 }

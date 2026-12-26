@@ -14,7 +14,9 @@ use crate::noise::PresharedKey;
 use crate::noise::errors::WireGuardError;
 use crate::noise::index_table::{Index, IndexTable};
 use crate::noise::session::Session;
-use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgHandshakeInit, WgHandshakeResp};
+use crate::packet::{
+    Packet, WgCookieReply, WgHandshakeBase, WgHandshakeInit, WgHandshakeResp, WgHeaders,
+};
 #[cfg(not(feature = "mock_instant"))]
 use crate::sleepyinstant::Instant;
 use aead::consts::{U16, U24};
@@ -321,6 +323,7 @@ pub struct Handshake {
     // TODO: make TimeStamper a singleton
     stamper: TimeStamper,
     pub(super) last_rtt: Option<u32>,
+    headers: WgHeaders,
 }
 
 #[derive(Default)]
@@ -456,6 +459,7 @@ impl Handshake {
         peer_static_public: x25519::PublicKey,
         index_table: IndexTable,
         preshared_key: Option<PresharedKey>,
+        headers: WgHeaders,
     ) -> Handshake {
         let params = NoiseParams::new(
             static_private,
@@ -473,6 +477,7 @@ impl Handshake {
             stamper: TimeStamper::new(),
             cookies: Default::default(),
             last_rtt: None,
+            headers,
         }
     }
 
@@ -747,6 +752,7 @@ impl Handshake {
             sender_index.get(),
             temp3,
             temp2,
+            self.headers,
         ))
     }
 
@@ -801,7 +807,11 @@ impl Handshake {
     }
 
     pub(super) fn format_handshake_initiation(&mut self) -> crate::packet::Packet<WgHandshakeInit> {
-        let mut handshake = WgHandshakeInit::new();
+        let header = self
+            .headers
+            .init
+            .pick_with(rand_core::RngCore::next_u64(&mut rand_core::OsRng));
+        let mut handshake = WgHandshakeInit::new_with_header(header);
 
         let local_index = self.index_table.new_index();
         let local_index_val = local_index.value();
@@ -895,7 +905,12 @@ impl Handshake {
         let local_index_val = local_index.value();
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
-        let mut resp = WgHandshakeResp::new(
+        let header = self
+            .headers
+            .resp
+            .pick_with(rand_core::RngCore::next_u64(&mut rand_core::OsRng));
+        let mut resp = WgHandshakeResp::new_with_header(
+            header,
             local_index_val,
             peer_index,
             *x25519::PublicKey::from(&ephemeral_private).as_bytes(),
@@ -952,7 +967,10 @@ impl Handshake {
 
         let packet = buf.overwrite_with(&resp);
 
-        (packet, Session::new(local_index, peer_index, temp2, temp3))
+        (
+            packet,
+            Session::new(local_index, peer_index, temp2, temp3, self.headers),
+        )
     }
 }
 

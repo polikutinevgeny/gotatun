@@ -150,6 +150,7 @@ impl<R: RngCore + Send> Tunn<R> {
                 peer_static_public,
                 index_table,
                 preshared_key,
+                rate_limiter.headers(),
             ),
             sessions: Default::default(),
             pending_responder: None,
@@ -1835,5 +1836,201 @@ mod tests {
         MockClock::set_time(RESUMED_TIME);
         my_tun.update_timers().unwrap();
         assert_eq!(my_tun.timers[TimerName::TimeCurrent], RESUMED_TIME);
+    }
+
+    #[test]
+    fn custom_amneziawg_headers_handshake_cookie_and_data() {
+        use crate::packet::{WgHeaderRange, WgHeaders};
+
+        let headers = WgHeaders {
+            init: WgHeaderRange::new(1_148_951_668, 1_148_951_700).unwrap(),
+            resp: WgHeaderRange::new(1_900_000_000, 1_900_000_050).unwrap(),
+            cookie: WgHeaderRange::new(2_100_000_000, 2_100_000_050).unwrap(),
+            data: WgHeaderRange::new(3_200_000_000, 3_200_000_100).unwrap(),
+        };
+        assert!(headers.is_valid());
+
+        let my_secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let my_pub = x25519_dalek::PublicKey::from(&my_secret);
+        let their_secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let their_pub = x25519_dalek::PublicKey::from(&their_secret);
+
+        let my_rl = Arc::new(RateLimiter::new_with_headers(&my_pub, 1, headers));
+        let their_rl = Arc::new(RateLimiter::new_with_headers(&their_pub, 1, headers));
+
+        let mut my_tun = Tunn::new(
+            my_secret,
+            their_pub,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::clone(&my_rl),
+        );
+        let mut their_tun = Tunn::new(
+            their_secret,
+            my_pub,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::clone(&their_rl),
+        );
+
+        let peer_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 51820);
+
+        // 1. HandshakeInit emits H1 wire bytes and passes RateLimiter MAC1 verification.
+        let init = create_handshake_init(&mut my_tun);
+        let init_bytes = init.as_bytes().to_vec();
+        let h1 = u32::from_le_bytes(init_bytes[..4].try_into().unwrap());
+        assert!(headers.init.contains(h1), "H1 out of range: {h1}");
+
+        // Reject standard WG header (1) on custom-header RateLimiter.
+        let mut std_init_bytes = init_bytes.clone();
+        std_init_bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            their_rl.verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&std_init_bytes[..]))
+            ),
+            Err(TunnResult::Err(WireGuardError::InvalidPacket))
+        ));
+
+        // Reject tampered H1 still inside H1 range because MAC1 covers bytes [0..4].
+        let mut tampered_init = init_bytes.clone();
+        let alt_h1 = if h1 == headers.init.min {
+            headers.init.max
+        } else {
+            headers.init.min
+        };
+        tampered_init[..4].copy_from_slice(&alt_h1.to_le_bytes());
+        assert!(matches!(
+            their_rl.verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&tampered_init[..]))
+            ),
+            Err(TunnResult::Err(WireGuardError::InvalidMac))
+        ));
+
+        // First valid initiation passes verify_packet (limit = 1).
+        let verified_init = their_rl
+            .verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&init_bytes[..])),
+            )
+            .expect("custom H1 initiation must verify");
+        let WgKind::HandshakeInit(verified_init) = verified_init else {
+            panic!("expected HandshakeInit");
+        };
+
+        // 2. Second initiation from same IP triggers CookieReply with custom H3 header.
+        let init2 = my_tun.format_handshake_initiation(true).unwrap();
+        let cookie_reply = match their_rl.verify_packet(peer_addr, init2.into_bytes()) {
+            Err(TunnResult::WriteToNetwork(WgKind::CookieReply(reply))) => reply,
+            other => panic!("expected CookieReply under load, got {other:?}"),
+        };
+        let cookie_bytes = cookie_reply.as_bytes().to_vec();
+        let h3 = u32::from_le_bytes(cookie_bytes[..4].try_into().unwrap());
+        assert!(headers.cookie.contains(h3), "H3 out of range: {h3}");
+        let parsed_cookie = my_rl
+            .verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&cookie_bytes[..])),
+            )
+            .expect("custom H3 cookie reply must parse");
+        assert!(matches!(
+            my_tun.handle_incoming_packet(parsed_cookie),
+            TunnResult::Done
+        ));
+
+        // Retry initiation now carries valid MAC2 over custom H1 and succeeds under load.
+        let init_with_mac2 = my_tun.format_handshake_initiation(true).unwrap();
+        let init_mac2_bytes = init_with_mac2.as_bytes().to_vec();
+        assert!(
+            headers
+                .init
+                .contains(u32::from_le_bytes(init_mac2_bytes[..4].try_into().unwrap()))
+        );
+        let verified_init_mac2 = their_rl
+            .verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&init_mac2_bytes[..])),
+            )
+            .expect("custom H1 initiation with MAC2 must verify under load");
+        let WgKind::HandshakeInit(verified_init_mac2) = verified_init_mac2 else {
+            panic!("expected HandshakeInit");
+        };
+        let _ = verified_init;
+
+        // 3. HandshakeResp emits H2 wire bytes and passes initiator RateLimiter verification.
+        let resp = create_handshake_response(&mut their_tun, verified_init_mac2);
+        let resp_bytes = resp.as_bytes().to_vec();
+        let h2 = u32::from_le_bytes(resp_bytes[..4].try_into().unwrap());
+        assert!(headers.resp.contains(h2), "H2 out of range: {h2}");
+        let verified_resp = my_rl
+            .verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&resp_bytes[..])),
+            )
+            .expect("custom H2 response must verify");
+
+        // 4. Keepalive and bidirectional data packets emit H4 wire bytes and decrypt cleanly.
+        let TunnResult::WriteToNetwork(WgKind::Data(keepalive)) =
+            my_tun.handle_incoming_packet(verified_resp)
+        else {
+            panic!("expected keepalive after response");
+        };
+        let ka_bytes = keepalive.as_bytes().to_vec();
+        let h4_ka = u32::from_le_bytes(ka_bytes[..4].try_into().unwrap());
+        assert!(
+            headers.data.contains(h4_ka),
+            "H4 keepalive out of range: {h4_ka}"
+        );
+        let verified_ka = their_rl
+            .verify_packet(peer_addr, Packet::from_bytes(BytesMut::from(&ka_bytes[..])))
+            .expect("custom H4 keepalive must parse");
+        assert!(matches!(
+            their_tun.handle_incoming_packet(verified_ka),
+            TunnResult::WriteToTunnel(p) if p.is_empty()
+        ));
+
+        let ip_pkt = create_ipv4_udp_packet();
+        let orig_payload = ip_pkt.as_bytes().to_vec();
+        let enc = my_tun
+            .encapsulate_with_session(ip_pkt.into_bytes())
+            .expect("encapsulate client->server");
+        let enc_bytes = enc.as_bytes().to_vec();
+        let h4 = u32::from_le_bytes(enc_bytes[..4].try_into().unwrap());
+        assert!(headers.data.contains(h4), "H4 data out of range: {h4}");
+        let verified_data = their_rl
+            .verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&enc_bytes[..])),
+            )
+            .expect("custom H4 data must parse");
+        let TunnResult::WriteToTunnel(dec) = their_tun.handle_incoming_packet(verified_data) else {
+            panic!("expected decrypted tunnel packet");
+        };
+        assert_eq!(dec.as_bytes(), orig_payload.as_slice());
+
+        // Reverse direction (server -> client) also emits H4 and decrypts cleanly.
+        let reply_enc = their_tun
+            .encapsulate_with_session(dec)
+            .expect("encapsulate server->client");
+        let reply_bytes = reply_enc.as_bytes().to_vec();
+        assert!(
+            headers
+                .data
+                .contains(u32::from_le_bytes(reply_bytes[..4].try_into().unwrap()))
+        );
+        let verified_reply = my_rl
+            .verify_packet(
+                peer_addr,
+                Packet::from_bytes(BytesMut::from(&reply_bytes[..])),
+            )
+            .expect("custom H4 reply must parse");
+        let TunnResult::WriteToTunnel(dec_reply) = my_tun.handle_incoming_packet(verified_reply)
+        else {
+            panic!("expected decrypted reply");
+        };
+        assert_eq!(dec_reply.as_bytes(), orig_payload.as_slice());
     }
 }

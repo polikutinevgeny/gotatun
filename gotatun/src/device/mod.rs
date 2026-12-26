@@ -43,7 +43,7 @@ use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::{Tunn, TunnResult};
-use crate::packet::{PacketBufPool, WgKind};
+use crate::packet::{PacketBufPool, WgHeaders, WgKind};
 use crate::task::Task;
 use crate::tun::{IpRecv, IpSend, MtuWatcher};
 use crate::udp::buffer::{BufferedUdpReceive, BufferedUdpSend};
@@ -138,6 +138,7 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
     peers_by_ip: AllowedIps<Arc<Mutex<PeerState>>>,
     peers_by_idx: parking_lot::Mutex<HashMap<u32, Arc<Mutex<PeerState>>>>,
     index_table: IndexTable,
+    wg_headers: WgHeaders,
 
     rate_limiter: Option<Arc<RateLimiter>>,
 
@@ -545,7 +546,11 @@ impl<T: DeviceTransports> DeviceState<T> {
             return Reconfigure::No;
         }
 
-        let rate_limiter = Arc::new(RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT));
+        let rate_limiter = Arc::new(RateLimiter::new_with_headers(
+            &public_key,
+            HANDSHAKE_RATE_LIMIT,
+            self.wg_headers,
+        ));
 
         for peer in self.peers.values_mut() {
             peer.lock().await.tunnel.set_static_private(

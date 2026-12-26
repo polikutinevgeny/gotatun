@@ -13,7 +13,7 @@
 use crate::{
     noise::errors::WireGuardError,
     noise::index_table::Index,
-    packet::{Packet, WgData, WgDataHeader, WgKind},
+    packet::{Packet, WgData, WgDataHeader, WgHeaders, WgKind},
 };
 use bytes::{Buf, BytesMut};
 use gotatun_crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -39,6 +39,7 @@ pub struct Session {
     sender: LessSafeKey,
     sending_key_counter: AtomicU64,
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
+    headers: WgHeaders,
 }
 
 impl std::fmt::Debug for Session {
@@ -189,6 +190,7 @@ impl Session {
         sending_index: u32,
         receiving_key: [u8; 32],
         sending_key: [u8; 32],
+        headers: WgHeaders,
     ) -> Session {
         Session {
             receiving_index: local_index,
@@ -199,6 +201,7 @@ impl Session {
             sender: LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &sending_key).unwrap()),
             sending_key_counter: AtomicU64::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
+            headers,
         }
     }
 
@@ -249,7 +252,14 @@ impl Session {
             .expect("buffer size is at least WgData::OVERHEAD");
 
         // Initialize wireguard header.
-        data.header = WgDataHeader::new()
+        let header = if self.headers.data.min == self.headers.data.max {
+            self.headers.data.min
+        } else {
+            self.headers
+                .data
+                .pick_with(rand_core::RngCore::next_u64(&mut rand_core::OsRng))
+        };
+        data.header = WgDataHeader::new_with_header(header)
             .with_receiver_idx(self.sending_index)
             .with_counter(sending_key_counter);
 
@@ -274,7 +284,9 @@ impl Session {
         data.tag_mut().copy_from_slice(tag.as_ref());
 
         // this won't panic since we've correctly initialized a WgData packet
-        let packet = buf.try_into_wg().expect("is a wireguard packet");
+        let packet = buf
+            .try_into_wg_with_headers(&self.headers)
+            .expect("is a wireguard packet");
         let WgKind::Data(packet) = packet else {
             unreachable!("is a wireguard data packet");
         };
@@ -341,7 +353,13 @@ mod tests {
     /// Build a `Session` with throwaway keys and a real receiving index.
     fn test_session() -> Session {
         let table: IndexTable = IndexTable::from_os_rng();
-        Session::new(table.new_index(), 0, [0u8; 32], [0u8; 32])
+        Session::new(
+            table.new_index(),
+            0,
+            [0u8; 32],
+            [0u8; 32],
+            WgHeaders::STANDARD,
+        )
     }
 
     /// Craft a (cryptographically invalid) `WgData` packet with a chosen receiver index and
